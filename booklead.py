@@ -218,11 +218,28 @@ def unatlib_download(url):
     soup = BeautifulSoup(html_text, 'html.parser')
     title = select_one_text_required(soup, 'title') or md5_hex(url)
     title = safe_file_name(title)
-    pdf_href = select_one_attr_required(soup, '#dsview', 'href')
-    pdf_url = f'https://elibrary.unatlib.ru{pdf_href}'
+    pdf_url = None
+    pdf_href = None
+    meta_pdf = soup.select_one('meta[name="citation_pdf_url"]')
+    if meta_pdf and meta_pdf.get('content'):
+        pdf_href = meta_pdf['content']
+    if not pdf_href:
+        link_pdf = soup.select_one('link[rel="item"][type="application/pdf"]')
+        if link_pdf and link_pdf.get('href'):
+            pdf_href = link_pdf['href']
+    if pdf_href:
+        match = re.search(r'/bitstreams/([^/?"#]+)', pdf_href)
+        if match:
+            # DSpace 7+: страница /bitstreams/<uuid>/download отдаёт SPA, сам файл берём через REST API
+            pdf_url = f'https://apielib.unatlib.ru/server/api/core/bitstreams/{match.group(1)}/content'
+        else:
+            pdf_url = urllib.parse.urljoin(url, pdf_href)
+    else:
+        pdf_href = select_one_attr_required(soup, '#dsview', 'href')
+        pdf_url = f'https://elibrary.unatlib.ru{pdf_href}'
     headers = {'Referer': 'https://elibrary.unatlib.ru/build/pdf.worker.js'}
     pdf_file = os.path.join(BOOK_DIR, f'{title}.pdf')
-    bro.download(pdf_url, pdf_file, headers, skip_if_file_exists=True)
+    bro.download(pdf_url, pdf_file, headers, content_type=re.compile('application/pdf'), skip_if_file_exists=True)
     return None  # all done, no further action needed
 
 
