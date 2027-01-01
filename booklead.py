@@ -5,7 +5,7 @@ import os
 import re
 import urllib.parse
 import asyncio
-from aiohttp import ClientSession,TCPConnector, ClientTimeout
+from aiohttp import ClientSession, ClientTimeout, ClientError
 import datetime
 import time
 import numpy as np
@@ -32,6 +32,10 @@ eshplDl_params = {
 
 prlDl_params = {
     'ext': 'jpg' }
+
+CONCURRENCY = 4  # одновременных запросов плиток
+ATTEMPTS = 5     # попыток на одну плитку
+RETRY_DELAY = 2  # первая пауза перед повтором, секунды
 
 headers_pr1 = {
     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
@@ -74,33 +78,88 @@ def saveImage(url, img_id, folder, ext, referer):
     expected_ct = re.compile('image/')
     bro.download(url, image_path, headers, content_type=expected_ct, skip_if_file_exists=True)
 
-async def fetch_image(url: str, i,queue, headers_pr1, sem):
+async def fetch_image(session, url, i, sem):
     """ Не добавляйте в util.py, у меня тогда asyncio не работал (может баг на моей стороне)
-    по url скачиваю картинку и добавляю в binary в queue asyncio
+    скачиваю одну плитку по url, при сбое повторяю; возвращаю (номер, binary)
     """
-    async with sem:
-        async with ClientSession(headers=headers_pr1,timeout=ClientTimeout(total=120, connect=30, sock_read=60),trust_env=True) as session: #,trust_env=True
-            async with session.get(url) as response:
-                result = (i, await response.read())
-                await queue.put(result)
-                
-async def async_images(url,num,headers_pr1):
-    """Не добавляйте в util.py, у меня тогда asyncio не работал (может баг на моей стороне)
-    call every tile image to download in async mode (in the end, add binary with the image number to results_prlDl
-    """
-    
-    sem = asyncio.Semaphore(5)##https://stackoverflow.com/questions/63347818/aiohttp-client-exceptions-clientconnectorerror-cannot-connect-to-host-stackover
-    queue = asyncio.Queue()
-    async with asyncio.TaskGroup() as group: #https://blog.csdn.net/y662225dd/article/details/135273140
-        for i in range(num):
-            headers_pr1.update({'User-Agent': random.choice(user_agents)})
-            group.create_task(fetch_image(url.format(i), i,queue,headers_pr1,sem))
+    for attempt in range(1, ATTEMPTS + 1):
+        try:
+            async with sem:
+                async with session.get(url) as response:
+                    response.raise_for_status()
+                    data = await response.read()
+            # проверяю, что пришла картинка, а не пустой ответ или страница с ошибкой
+            if not data or cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR) is None:
+                raise ValueError(f'ответ не является картинкой (HTTP {response.status}, {len(data)} байт)')
+            return i, data
+        except (ClientError, asyncio.TimeoutError, OSError, ValueError) as e:
+            reason = f'{type(e).__name__}: {e}'
+            if attempt == ATTEMPTS:
+                raise RuntimeError(f'плитка {i} не скачана после {ATTEMPTS} попыток ({reason}) {url}') from e
+            delay = RETRY_DELAY * 2 ** (attempt - 1)  # 2, 4, 8, 16 секунд
+            log.warning(f'Плитка {i}, попытка {attempt}/{ATTEMPTS}: {reason}. Повтор через {delay} с')
+            await asyncio.sleep(delay)
 
-    global results_prlDl
-    results_prlDl=[]
-    while not queue.empty():
-        results_prlDl.append(await queue.get())
-        
+
+async def async_images(session, url, num, sem):
+    """Скачиваю все плитки страницы; результат в том же порядке, что и номера плиток"""
+    tasks = [asyncio.ensure_future(fetch_image(session, url.format(i), i, sem)) for i in range(num)]
+    try:
+        return await asyncio.gather(*tasks)
+    finally:  # при ошибке останавливаю остальные загрузки
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def download_pages(book, pages, title, referer):
+    """Все страницы книги через одну сессию; готовые страницы пропускаются"""
+    ext = prlDl_params['ext']
+    # If-Modified-Since убран: с ним сервер может ответить 304 без картинки
+    headers = {k: v for k, v in headers_pr1.items() if k != 'If-Modified-Since'}
+    headers.update({'Referer': referer, 'User-Agent': random.choice(user_agents)})
+    timeout = ClientTimeout(total=180, connect=45, sock_read=120)
+    sem = asyncio.Semaphore(CONCURRENCY)
+    num_of_pages_down = 0  # for the time prediction
+    start = datetime.datetime.now()  # for the time prediction
+
+    async with ClientSession(headers=headers, timeout=timeout, trust_env=True) as session:
+        for idx, page in enumerate(pages):
+            img_url = 'https://content.prlib.ru/fcgi-bin/iipsrv.fcgi?FIF={}/{}&JTL={},'.format(
+                book['imageDir'], page['f'], page['m']) #поменял здесь немного вид урл, так как по частям качаю
+            # брал урл отсюда: https://iipimage.sourceforge.io/documentation/protocol
+            img_url += "{}"
+            width, height = number_of_images(page["d"][-1]['w'], page["d"][-1]['h'])
+
+            image_short = '%05d.%s' % (idx+1, ext)
+            image_path = os.path.join(BOOK_DIR, title, image_short)
+
+            if os.path.exists(image_path) and os.stat(image_path).st_size > 0:
+                log.info(f'Пропускаю скачанный файл: {image_path}')
+                progress(f'  Прогресс: {idx + 1} из {len(pages)} стр. ')
+                continue
+
+            mkdirs_for_regular_file(image_path)
+            try:
+                results = await async_images(session, img_url, width*height, sem)
+            except RuntimeError as e:
+                raise RuntimeError(f'Страница {idx + 1} из {len(pages)}: {e}. Готовые страницы сохранены, '
+                                   f'запустите ту же команду ещё раз.') from e
+
+            # просессить все данные и в конце вывести картинку
+            # через временный файл, чтобы не оставить обрезанную страницу
+            Postprocess(results, width, height, image_path + '.part')
+            os.replace(image_path + '.part', image_path)
+
+            # Time Formatting/Prediction:
+            prog = datetime.datetime.now()-start
+            num_of_pages_down += 1
+            left = prog/num_of_pages_down*(len(pages)-(idx+1)) #based on the values before prediction
+            minutes, seconds = Time_Processing(left)
+            past_min, past_sec = Time_Processing(prog)
+            progress(f'  Прогресс: {idx + 1} из {len(pages)} стр. | Прошло (мин:сек): {past_min}:{past_sec:02d} ;Осталось: {minutes}:{seconds:02d} ')
+
+
 def eshplDl(url):
     ext = eshplDl_params['ext']
     quality = eshplDl_params['quality']
@@ -152,57 +211,7 @@ def prlDl(url):
     json_text = bro.get_text(book['objectData'])
     book_data = json.loads(json_text)
     pages = book_data['pgs']
-    num_of_pages_down=0 #for the time prediction
-    start=datetime.datetime.now()#for the time prediction
-    for idx, page in enumerate(pages):
-        
-        img_url = 'https://content.prlib.ru/fcgi-bin/iipsrv.fcgi?FIF={}/{}&JTL={},'.format(
-            book['imageDir'], page['f'], page['m']) #поменял здесь немного вид урл, так как по частям качаю
-        # брал урл отсюда: https://iipimage.sourceforge.io/documentation/protocol
-        img_url+="{}"
-        width, height=number_of_images(page["d"][len(page['d']) - 1]['w'],page["d"][len(page['d']) - 1]['h'])
-        
-        image_short = '%05d.%s' % (idx+1, ext)
-        image_path = os.path.join(BOOK_DIR, title, image_short)
-
-        # заменяю все фичи ручками (например тут skip_if_exists), которые были ранее доступны через функции 
-        #(т.к. метод у меня скачивания немного другой)
-        if os.path.exists(image_path) and os.stat(image_path).st_size > 0:
-            log.info(f'Пропускаю скачанный файл: {image_path}')
-            progress(f'  Прогресс: {idx + 1} из {len(pages)} стр. ')
-        else: 
-            mkdirs_for_regular_file(image_path)
-            #nest_asyncio.apply() # нужен только чтобы async работал нормально в Jupyter ( https://pypi.org/project/nest-asyncio/)
-            # получить все данные с картиники:
-            global headers_pr1
-            headers_pr1.update({'Referer': url})
-            
-            flag=True #для проверки на хороший requests
-            global results_prlDl
-            while flag: #just keep quering the connection
-                try:
-                    
-                    asyncio.run(async_images(img_url,width*height,headers_pr1)) #Downgrade to 3.6.2  #Using Python 3.8 https://blog.csdn.net/y662225dd/article/details/135273140
-                    #loop = asyncio.get_event_loop() #for old version of aiohttp: 3.6.2
-                    #loop.run_until_complete(async_images(img_url,width*height,headers))
-                except Exception as Argument:  #Error coding
-                    time.sleep(1.0)
-
-                    logging.exception("Error occurred in ASYNCIO") 
-                else:
-                    if len(results_prlDl)!=0:
-                        flag=False
-
-            # просессить все данные и в конце вывести картинку
-            Postprocess(results_prlDl,width,height, image_path)
-            
-            # Time Formatting/Prediction:
-            prog=datetime.datetime.now()-start
-            num_of_pages_down+=1
-            left=prog/num_of_pages_down*(len(pages)-(idx+1)) #based on the values before prediction
-            minutes, seconds = Time_Processing(left)
-            past_min, past_sec=Time_Processing(prog)
-            progress(f'  Прогресс: {idx + 1} из {len(pages)} стр. | Прошло (мин:сек): {past_min}:{past_sec:02d} ;Осталось: {minutes}:{seconds:02d} ')
+    asyncio.run(download_pages(book, pages, title, url))
     return title, ext
 
 
