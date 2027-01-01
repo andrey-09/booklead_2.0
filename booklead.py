@@ -7,20 +7,19 @@ import urllib.parse
 import asyncio
 from aiohttp import ClientSession, ClientTimeout, ClientError
 import datetime
+import glob
+import threading
 import time
 import numpy as np
 #import nest_asyncio #used for debugging
-from util import CV2_Russian, BinaryToDecimal,number_of_images, Postprocess, Time_Processing
+import util
+from util import number_of_images, Postprocess, Time_Processing
 import cv2
-import random
 import img2pdf
 from bs4 import BeautifulSoup
-import sys
 from util import get_logger
 from util import md5_hex, to_float, cut_bom, perror, progress, ptext, safe_file_name, Browser, select_one_text_optional
 from util import select_one_text_required, select_one_attr_required, gwar_fix_json,mkdirs_for_regular_file
-from util import user_agents
-import logging
 log = get_logger(__name__)
 
 BOOK_DIR = 'books'
@@ -33,8 +32,9 @@ eshplDl_params = {
 prlDl_params = {
     'ext': 'jpg' }
 
-CONCURRENCY = 4  # одновременных запросов плиток
-ATTEMPTS = 5     # попыток на одну плитку
+CONCURRENCY = 4         # prlib.ru: одновременных запросов плиток на одно ядро
+ESHPL_CONCURRENCY = 10  # ГПИБ: одновременных запросов страниц на одно ядро
+ATTEMPTS = 5            # попыток на одну плитку/страницу
 RETRY_DELAY = 2  # первая пауза перед повтором, секунды
 
 headers_pr1 = {
@@ -56,7 +56,26 @@ headers_pr1 = {
     'sec-gpc': '1',
 }
 
-bro: Browser
+local = threading.local()     # у каждого потока свой Browser
+stop_event = threading.Event()  # Ctrl+C или превышен --max_size
+list_lock = threading.Lock()
+
+
+class Stopped(Exception):
+    pass
+
+
+def check_stop():
+    if stop_event.is_set():
+        raise Stopped('загрузка остановлена')
+
+
+def folder_name(title, url):
+    """Название + номер книги из урла: тома с одинаковым названием не смешиваются,
+    длинные названия обрезаются"""
+    parts = urllib.parse.urlsplit(url)
+    book_id = safe_file_name((parts.query or parts.path).rstrip('/').split('/')[-1])[-40:]
+    return f'{title[:100].strip(" .,")} {book_id or md5_hex(url)[:8]}'
 
 
 def makePdf(pdf_path, img_folder, img_ext):
@@ -76,18 +95,25 @@ def saveImage(url, img_id, folder, ext, referer):
     image_path = os.path.join(BOOK_DIR, folder, image_short)
     headers = {'Referer': referer}
     expected_ct = re.compile('image/')
-    bro.download(url, image_path, headers, content_type=expected_ct, skip_if_file_exists=True)
+    check_stop()
+    local.bro.download(url, image_path, headers, content_type=expected_ct, skip_if_file_exists=True)
 
-async def fetch_image(session, url, i, sem):
+async def fetch_image(session, url, i, sem, what='плитка'):
     """ Не добавляйте в util.py, у меня тогда asyncio не работал (может баг на моей стороне)
-    скачиваю одну плитку по url, при сбое повторяю; возвращаю (номер, binary)
+    скачиваю одну картинку по url, при сбое повторяю; возвращаю (номер, binary)
     """
     for attempt in range(1, ATTEMPTS + 1):
+        check_stop()
         try:
             async with sem:
                 async with session.get(url) as response:
                     response.raise_for_status()
                     data = await response.read()
+                    # сайт может прислать JS-проверку браузера вместо картинки
+                    match = re.search(rb"document\.cookie\s*=\s*['\"]([^'\";]+)", data[:5000])
+                    if match and b'=' in match.group(1):
+                        name, value = match.group(1).decode().split('=', 1)
+                        session.cookie_jar.update_cookies({name: value}, response.url)
             # проверяю, что пришла картинка, а не пустой ответ или страница с ошибкой
             if not data or cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR) is None:
                 raise ValueError(f'ответ не является картинкой (HTTP {response.status}, {len(data)} байт)')
@@ -95,9 +121,9 @@ async def fetch_image(session, url, i, sem):
         except (ClientError, asyncio.TimeoutError, OSError, ValueError) as e:
             reason = f'{type(e).__name__}: {e}'
             if attempt == ATTEMPTS:
-                raise RuntimeError(f'плитка {i} не скачана после {ATTEMPTS} попыток ({reason}) {url}') from e
+                raise RuntimeError(f'{what} {i} не скачана после {ATTEMPTS} попыток ({reason}) {url}') from e
             delay = RETRY_DELAY * 2 ** (attempt - 1)  # 2, 4, 8, 16 секунд
-            log.warning(f'Плитка {i}, попытка {attempt}/{ATTEMPTS}: {reason}. Повтор через {delay} с')
+            log.warning(f'{what} {i}, попытка {attempt}/{ATTEMPTS}: {reason}. Повтор через {delay} с')
             await asyncio.sleep(delay)
 
 
@@ -117,13 +143,14 @@ async def download_pages(book, pages, title, referer):
     ext = prlDl_params['ext']
     # If-Modified-Since убран: с ним сервер может ответить 304 без картинки
     headers = {k: v for k, v in headers_pr1.items() if k != 'If-Modified-Since'}
-    headers.update({'Referer': referer, 'User-Agent': random.choice(user_agents)})
+    headers.update({'Referer': referer, 'User-Agent': local.bro.user_agent})
     timeout = ClientTimeout(total=180, connect=45, sock_read=120)
     sem = asyncio.Semaphore(CONCURRENCY)
     num_of_pages_down = 0  # for the time prediction
     start = datetime.datetime.now()  # for the time prediction
 
-    async with ClientSession(headers=headers, timeout=timeout, trust_env=True) as session:
+    async with ClientSession(headers=headers, timeout=timeout, trust_env=True,
+                             cookies=local.bro.session.cookies.get_dict()) as session:
         for idx, page in enumerate(pages):
             img_url = 'https://content.prlib.ru/fcgi-bin/iipsrv.fcgi?FIF={}/{}&JTL={},'.format(
                 book['imageDir'], page['f'], page['m']) #поменял здесь немного вид урл, так как по частям качаю
@@ -160,32 +187,72 @@ async def download_pages(book, pages, title, referer):
             progress(f'  Прогресс: {idx + 1} из {len(pages)} стр. | Прошло (мин:сек): {past_min}:{past_sec:02d} ;Осталось: {minutes}:{seconds:02d} ')
 
 
+async def download_eshpl_pages(jobs, total, referer):
+    """Страницы ГПИБ качаются параллельно; jobs: список (номер, url, путь)"""
+    headers = {'Referer': referer, 'User-Agent': local.bro.user_agent}
+    timeout = ClientTimeout(total=300, connect=45, sock_read=120)
+    pause = local.bro.pause
+    sem = asyncio.Semaphore(1 if pause else ESHPL_CONCURRENCY)  # с --pause строго по одной
+    done = total - len(jobs)
+    start = datetime.datetime.now()
+
+    async with ClientSession(headers=headers, timeout=timeout, trust_env=True,
+                             cookies=local.bro.session.cookies.get_dict()) as session:
+        async def one(num, img_url, image_path):
+            nonlocal done
+            if pause:
+                await asyncio.sleep(pause)
+            _, data = await fetch_image(session, img_url, num, sem, what='страница')
+            with open(image_path + '.part', 'wb') as fd:
+                fd.write(data)
+            os.replace(image_path + '.part', image_path)
+            done += 1
+            past_min, past_sec = Time_Processing(datetime.datetime.now() - start)
+            progress(f'  Прогресс: {done} из {total} стр. | Прошло (мин:сек): {past_min}:{past_sec:02d} ')
+
+        # ошибка на одной странице не отменяет остальные
+        results = await asyncio.gather(*(one(*job) for job in jobs), return_exceptions=True)
+
+    check_stop()
+    errors = [r for r in results if isinstance(r, BaseException)]
+    if errors:
+        raise RuntimeError(f'Не скачано страниц: {len(errors)} из {total} ({errors[0]}). Готовые сохранены, '
+                           f'запустите ту же команду ещё раз.')
+
+
 def eshplDl(url):
     ext = eshplDl_params['ext']
     quality = eshplDl_params['quality']
     domain = urllib.parse.urlsplit(url).netloc
 
-    html_text = bro.get_text(url)
-    
+    html_text = local.bro.get_text(url)
+
     soup = BeautifulSoup(html_text, 'html.parser')
     title = select_one_text_optional(soup, 'title') or md5_hex(url)
-    title = safe_file_name(title)
-    
-    for script in soup.findAll('script'):
-        
-        
+    title = folder_name(safe_file_name(title), url)
+
+    book_json = None
+    for script in soup.find_all('script'):
         st = str(script)
-        
         if 'initDocview' in st:
             book_json = json.loads(st[st.find('{"'): st.find(')')])
+    if not book_json:
+        raise Exception('На странице не найден список страниц книги (initDocview)')
     ptext(f' Каталог для загрузки: {title}')
     pages = book_json['pages']
+
+    jobs = []
     for idx, page in enumerate(pages):
-        img_url = f'http://{domain}/pages/{page["id"]}/zooms/{quality}'
-        saveImage(img_url, idx + 1, title, ext, url)
-        progress(f'  Прогресс: {idx + 1} из {len(pages)} стр.')
+        image_path = os.path.join(BOOK_DIR, title, '%05d.%s' % (idx + 1, ext))
+        if os.path.exists(image_path) and os.stat(image_path).st_size > 0:
+            log.info(f'Пропускаю скачанный файл: {image_path}')
+            continue
+        mkdirs_for_regular_file(image_path)
+        jobs.append((idx + 1, f'http://{domain}/pages/{page["id"]}/zooms/{quality}', image_path))
+    if jobs:
+        asyncio.run(download_eshpl_pages(jobs, len(pages), url))
     return title, ext
-    
+
 
 def prlDl(url):
     """
@@ -194,10 +261,10 @@ def prlDl(url):
     Пример урла книги (HTML) - https://www.prlib.ru/item/420931
     """
     ext = prlDl_params['ext']
-    html_text = bro.get_text(url)
+    html_text = local.bro.get_text(url)
     soup = BeautifulSoup(html_text, 'html.parser')
     title = select_one_text_optional(soup, 'h1') or md5_hex(url)
-    title = safe_file_name(title)
+    title = folder_name(safe_file_name(title), url)
     ptext(f'Каталог для загрузки: {title}')
     
     for script in soup.find_all('script'): #findAll deprecated
@@ -208,7 +275,7 @@ def prlDl(url):
                 book = book_json['diva']['1']['options']
             elif "node" in url.split("prlib.ru/")[1]:     #case for https://www.prlib.ru/node/***
                 book = book_json['diva']['settings']
-    json_text = bro.get_text(book['objectData'])
+    json_text = local.bro.get_text(book['objectData'])
     book_data = json.loads(json_text)
     pages = book_data['pgs']
     asyncio.run(download_pages(book, pages, title, url))
@@ -223,10 +290,10 @@ def unatlib_download(url):
     Пример урла книги (PDF) - https://elibrary.unatlib.ru/bitstream/handle/123456789/18116/uiiyl_book_075.pdf
     Реферером должен быть https://elibrary.unatlib.ru/build/pdf.worker.js
     """
-    html_text = bro.get_text(url)
+    html_text = local.bro.get_text(url)
     soup = BeautifulSoup(html_text, 'html.parser')
     title = select_one_text_required(soup, 'title') or md5_hex(url)
-    title = safe_file_name(title)
+    title = folder_name(safe_file_name(title), url)
     pdf_url = None
     pdf_href = None
     meta_pdf = soup.select_one('meta[name="citation_pdf_url"]')
@@ -248,8 +315,8 @@ def unatlib_download(url):
         pdf_url = f'https://elibrary.unatlib.ru{pdf_href}'
     headers = {'Referer': 'https://elibrary.unatlib.ru/build/pdf.worker.js'}
     pdf_file = os.path.join(BOOK_DIR, f'{title}.pdf')
-    bro.download(pdf_url, pdf_file, headers, content_type=re.compile('application/pdf'), skip_if_file_exists=True)
-    return None  # all done, no further action needed
+    local.bro.download(pdf_url, pdf_file, headers, content_type=re.compile('application/pdf'), skip_if_file_exists=True)
+    return True  # PDF уже готов, больше ничего делать не нужно
 
 
 def gwarDL(url): 
@@ -264,11 +331,11 @@ def gwarDL(url):
     json_url = ''
     request_data = {}
 
-    html_text = bro.get_text(url)
+    html_text = local.bro.get_text(url)
     soup = BeautifulSoup(html_text, 'html.parser')
 
     title = select_one_text_required(soup, 'title') or md5_hex(url)
-    title = safe_file_name(title)
+    title = safe_file_name(title)[:100].strip(' .,')
 
     for script in soup.findAll('script'):
         st = str(script)
@@ -321,15 +388,15 @@ def gwarDL(url):
                 pdf_url = f'https://cdn.gwar.mil.ru/bookload/{pdf_href}.pdf'
                 headers = {'Referer': url}
                 pdf_file = os.path.join(BOOK_DIR, f'{title}.pdf')
-                bro.download(pdf_url, pdf_file, headers, skip_if_file_exists=True)
-            return None  # all done, no further action needed
+                local.bro.download(pdf_url, pdf_file, headers, skip_if_file_exists=True)
+            return True  # PDF уже готов, больше ничего делать не нужно
 
-    book_dir = ('{}_{}'.format(book_id, title))[0:224]
+    book_dir = '{}_{}'.format(book_id, title)[:100].strip(' .,')
 
     ptext(f' Каталог для загрузки: {book_dir}')
     request_headers = {'referer': url}
 
-    json_text = bro.post_text(json_url, request_headers, request_data)
+    json_text = local.bro.post_text(json_url, request_headers, request_data)
     book_data = json.loads(json_text)
     pages = book_data['hits']['hits']
     for idx, page in enumerate(pages):
@@ -347,7 +414,7 @@ def gwarDL(url):
             image_url)
         saveImage(img_url, idx + 1, book_dir, ext, 'https://gwar.mil.ru/')
         progress(f'  Прогресс: {idx + 1} из {len(pages)} стр.')
-    return title, ext
+    return book_dir, ext
 
 
 domains = {
@@ -373,6 +440,8 @@ def download_book(url):
             return None
         ptext(f'Cсылка: {url}')
         return site_downloader(url)
+    except Stopped:
+        return None
     except Exception as e:
         log.exception('Перехвачена ошибка в download_book')
         perror(e)
@@ -384,7 +453,7 @@ def collect_urls():
     if args.url:
         urls.append(args.url)
     if args.list:
-        with open(args.list) as fp:
+        with open(args.list, encoding='utf-8-sig') as fp:
             urls.extend([line.strip() for line in fp])
     return list(
         filter(lambda x: not x.startswith('#'),
@@ -392,27 +461,107 @@ def collect_urls():
                       map(lambda x: cut_bom(x).strip(), urls))))
 
 
+def save_list(path, urls):
+    with open(path, 'w', encoding='utf-8') as fp:
+        fp.write('\n'.join(urls))
+
+
+def read_saved_urls():
+    urls = []
+    for path in sorted(glob.glob('urls_*.txt')):
+        with open(path, encoding='utf-8') as fp:
+            urls.extend(line.strip() for line in fp if line.strip())
+    return urls
+
+
+def folder_size_gb(path):
+    total = 0
+    for root, _, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:  # временный файл уже переименован другим потоком
+                pass
+    return total / 2 ** 30
+
+
+def process_book(url):
+    """True, если книга (и PDF, если просили) готова"""
+    load = download_book(url)
+    if not load:
+        return False
+    if load is not True and args.pdf.lower() in ['y', 'yes']:
+        progress('  Создание PDF...')
+        title, img_ext = load
+        pdf_path = os.path.join(BOOK_DIR, f'{title}.pdf')
+        try:
+            makePdf(pdf_path, os.path.join(BOOK_DIR, title), img_ext)
+        except Exception as e:
+            log.exception('Ошибка при создании PDF')
+            perror(e)
+            return False
+        ptext(f' - Файл сохранён: {pdf_path}')
+    return True
+
+
+def worker(num, urls, pause):
+    """Один поток: свой список книг, свой Browser. В urls_N.txt остаются только нескачанные"""
+    local.bro = Browser(pause=pause)
+    path = f'urls_{num}.txt'
+    left = list(urls)
+    for attempt in (1, 2):  # неудачные книги пробую ещё раз в конце
+        for url in list(left):
+            if stop_event.is_set():
+                return
+            if folder_size_gb(BOOK_DIR) > args.max_size:
+                ptext(f'Папка {BOOK_DIR} больше {args.max_size} ГБ, останавливаю загрузку')
+                stop_event.set()
+                return
+            if process_book(url):
+                left.remove(url)
+                with list_lock:
+                    save_list(path, left)
+    log.info(f'Поток {num} закончил, не скачано книг: {len(left)}')
+
+
 def main():
     try:
-        global bro
         log.info('Программа стартовала')
         urls = collect_urls()
+        if args.continue1:
+            urls = read_saved_urls() + urls
+        urls = list(dict.fromkeys(urls))  # без повторов: два потока не должны качать одну книгу
         ptext(f'Ссылок для загрузки: {len(urls)}')
-        pause = 0
-        if args.pause:
-            pause = to_float(args.pause)
-        bro = Browser(pause=pause)
-        for url in urls:
-            load = download_book(url)
-            if load and args.pdf.lower() in ['y', 'yes']:
-                progress('  Создание PDF...')
-                title, img_ext = load
-                img_folder_full = os.path.join(BOOK_DIR, title)
-                pdf_path = os.path.join(BOOK_DIR, f'{title}.pdf')
-                makePdf(pdf_path, img_folder_full, img_ext)
-                ptext(f' - Файл сохранён: {pdf_path}')
-    except KeyboardInterrupt:
-        perror('\nЗагрузка прервана пользователем')
+        if not urls:
+            return
+        pause = to_float(args.pause) if args.pause else 0
+        cores = max(1, min(args.cores, len(urls)))
+        util.show_progress = cores == 1
+
+        # делю ссылки по потокам и запоминаю их для --continue
+        for old_file in glob.glob('urls_*.txt'):
+            os.remove(old_file)
+        threads = []
+        for i in range(cores):
+            part = urls[i::cores]
+            save_list(f'urls_{i}.txt', part)
+            threads.append(threading.Thread(target=worker, args=(i, part, pause), daemon=True))
+        for thread in threads:
+            thread.start()
+        try:
+            while any(t.is_alive() for t in threads):
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            perror('Загрузка прервана пользователем, останавливаю потоки...')
+            stop_event.set()
+            for thread in threads:
+                thread.join()
+
+        left = read_saved_urls()
+        if left:
+            ptext(f'Не скачано книг: {len(left)}. Подробности в log.txt, продолжить: --continue 1')
+        else:
+            ptext('Все книги скачаны')
     except Exception as e:
         log.exception('\nПерехвачена ошибка в main')
         perror(e)
@@ -427,8 +576,14 @@ if __name__ == '__main__':
     parser.add_argument('--url', dest='url', default='', metavar='"http://..."', help='Ссылка на книгу')
     parser.add_argument('--pause', dest='pause', default='0', metavar='1.0',
                         help='Пауза между HTTP-запросами в секундах')
+    parser.add_argument('--cores', dest='cores', default=1, metavar='1', type=int,
+                        help='Сколько книг качать параллельно')
+    parser.add_argument('--continue', dest='continue1', default=0, metavar='0', type=int,
+                        help='(0/1) Докачать то, что осталось в urls_*.txt')
+    parser.add_argument('--max_size', dest='max_size', default=100, metavar='100', type=float,
+                        help='Максимальный размер папки с загрузками в ГБ')
     args = parser.parse_args()
-    if args.url or args.list:
+    if args.url or args.list or args.continue1:
         main()
     else:
         parser.print_help()
