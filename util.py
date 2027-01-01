@@ -254,13 +254,43 @@ class Browser:
 
     def __init__(self, pause: float):
         self.pause = pause
+        self.session = requests.Session()
+
+    @staticmethod
+    def _extract_challenge_cookie(response: Response) -> Optional[str]:
+        content_type = response.headers.get('content-type', '')
+        if 'text/html' not in content_type.lower():
+            return None
+        html = response.text
+        if 'document.cookie' not in html or 'window.location.reload' not in html:
+            return None
+        match = re.search(r"document\.cookie\s*=\s*['\"]([^'\"]+)['\"]", html)
+        if not match:
+            return None
+        cookie = match.group(1).split(';', 1)[0].strip()
+        return cookie if '=' in cookie else None
+
+    def _get(self, url: str, headers: Dict = None, **kwargs):
+        response = self.session.get(url, headers=headers, **kwargs)
+        seen_cookies = set()
+        for _ in range(3):
+            cookie = self._extract_challenge_cookie(response)
+            if not cookie or cookie in seen_cookies:
+                break
+            seen_cookies.add(cookie)
+            name, value = cookie.split('=', 1)
+            log.info(f'Получена JS-проверка браузера, устанавливаю cookie {name}')
+            self.session.cookies.set(name, value)
+            response.close()
+            response = self.session.get(url, headers=headers, **kwargs)
+        return response
 
     @pausable
     def get_text(self, url: str, headers: Dict = None, content_type: str = None):
         headers = self._prepare_headers(headers)
         log.info(f'Запрашиваю GET {url}')
         log.info(f'Заголовки: {headers}')
-        response = requests.get(url, headers=headers)
+        response = self._get(url, headers=headers)
         log.info(f'Ответ: {response.status_code} {response.reason}')
         log.info(f'Заголовки: {response.headers}')
         self._validate_response(response, url, content_type)
@@ -271,7 +301,7 @@ class Browser:
         headers = self._prepare_headers(headers)
         log.info(f'Запрашиваю POST {url}')
         log.info(f'Заголовки: {headers}')
-        response = requests.post(url, headers=headers, data=json.dumps(data))
+        response = self.session.post(url, headers=headers, data=json.dumps(data))
         log.info(f'Ответ: {response.status_code} {response.reason}')
         log.info(f'Заголовки: {response.headers}')
         self._validate_response(response, url, content_type)
@@ -292,7 +322,7 @@ class Browser:
         headers = self._prepare_headers(headers)
         log.info(f'Запрашиваю GET {url}')
         log.info(f'Заголовки: {headers}')
-        response = requests.get(url, stream=True, headers=headers)
+        response = self._get(url, stream=True, headers=headers)
         log.info(f'Ответ: {response.status_code} {response.reason}')
         log.info(f'Заголовки: {response.headers}')
         self._validate_response(response, url, content_type)
