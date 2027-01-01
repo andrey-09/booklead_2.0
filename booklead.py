@@ -79,7 +79,7 @@ async def fetch_image(url: str, i,queue, headers_pr1, sem):
     по url скачиваю картинку и добавляю в binary в queue asyncio
     """
     async with sem:
-        async with ClientSession(headers=headers_pr1,timeout=ClientTimeout(total=5),trust_env=True) as session: #,trust_env=True
+        async with ClientSession(headers=headers_pr1,timeout=ClientTimeout(total=120, connect=30, sock_read=60),trust_env=True) as session: #,trust_env=True
             async with session.get(url) as response:
                 result = (i, await response.read())
                 await queue.put(result)
@@ -89,7 +89,7 @@ async def async_images(url,num,headers_pr1):
     call every tile image to download in async mode (in the end, add binary with the image number to results_prlDl
     """
     
-    sem = asyncio.Semaphore(100)##https://stackoverflow.com/questions/63347818/aiohttp-client-exceptions-clientconnectorerror-cannot-connect-to-host-stackover
+    sem = asyncio.Semaphore(5)##https://stackoverflow.com/questions/63347818/aiohttp-client-exceptions-clientconnectorerror-cannot-connect-to-host-stackover
     queue = asyncio.Queue()
     async with asyncio.TaskGroup() as group: #https://blog.csdn.net/y662225dd/article/details/135273140
         for i in range(num):
